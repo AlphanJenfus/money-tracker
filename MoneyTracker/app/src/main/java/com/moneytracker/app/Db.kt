@@ -13,11 +13,14 @@ data class Txn(
     val isDebit: Boolean,
     val merchant: String,
     val category: String,
-    val source: String
+    val source: String,
+    val upi: String?,
+    val ref: String?,
+    val note: String?
 )
 
 /** Local database. Everything stays on the phone. */
-class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "money.db", null, 1) {
+class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "money.db", null, 2) {
 
     companion object {
         @Volatile
@@ -42,18 +45,34 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "money.db", n
                 "merchant TEXT NOT NULL, " +
                 "category TEXT NOT NULL, " +
                 "source TEXT NOT NULL, " +
-                "hash TEXT)"
+                "hash TEXT, " +
+                "upi TEXT, " +
+                "ref TEXT, " +
+                "note TEXT)"
         )
         db.execSQL("CREATE INDEX idx_txns_ts ON txns(ts)")
         db.execSQL("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)")
+        db.execSQL("CREATE TABLE payees (upi TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL)")
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            db.execSQL("ALTER TABLE txns ADD COLUMN upi TEXT")
+            db.execSQL("ALTER TABLE txns ADD COLUMN ref TEXT")
+            db.execSQL("ALTER TABLE txns ADD COLUMN note TEXT")
+            db.execSQL("CREATE TABLE IF NOT EXISTS payees (upi TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL)")
+            // SMS entries are cleared; the app re-imports them (now with reference numbers).
+            db.execSQL("DELETE FROM txns WHERE source='SMS'")
+            db.execSQL("DELETE FROM meta WHERE k IN ('bal','bal_ts')")
+        }
+    }
 
     private fun sha(s: String): String {
         val d = MessageDigest.getInstance("SHA-1").digest(s.toByteArray())
         return d.joinToString("") { "%02x".format(it) }
     }
+
+    private fun kindCategory(kind: String): String = if (kind == "Friend") "Friends" else "Shopping"
 
     // ---- meta (balance) ----
 
@@ -75,7 +94,6 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "money.db", n
             setMeta(db, "bal", smsBalance.toString())
             setMeta(db, "bal_ts", ts.toString())
         } else if (cur != null) {
-            // SMS had no balance: keep a running balance from the last known one
             val next = if (p.isDebit) cur - p.amount else cur + p.amount
             setMeta(db, "bal", next.toString())
             setMeta(db, "bal_ts", ts.toString())
@@ -107,14 +125,35 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "money.db", n
         db.rawQuery("SELECT 1 FROM txns WHERE hash=? AND ABS(ts-$ts)<600000 LIMIT 1", arrayOf(h)).use { c ->
             if (c.moveToFirst()) return false
         }
+        val r = p.ref
+        if (r != null) {
+            db.rawQuery("SELECT 1 FROM txns WHERE ref=? LIMIT 1", arrayOf(r)).use { c ->
+                if (c.moveToFirst()) return false
+            }
+        }
+
+        var merchant = p.merchant
+        var category = p.category
+        val u = p.upi
+        if (u != null) {
+            db.rawQuery("SELECT name, kind FROM payees WHERE upi=?", arrayOf(u)).use { c ->
+                if (c.moveToFirst()) {
+                    merchant = c.getString(0)
+                    if (p.isDebit) category = kindCategory(c.getString(1))
+                }
+            }
+        }
+
         val cv = ContentValues()
         cv.put("ts", ts)
         cv.put("amount", p.amount)
         cv.put("debit", if (p.isDebit) 1 else 0)
-        cv.put("merchant", p.merchant)
-        cv.put("category", p.category)
+        cv.put("merchant", merchant)
+        cv.put("category", category)
         cv.put("source", "SMS")
         cv.put("hash", h)
+        cv.put("upi", u)
+        cv.put("ref", r)
         db.insert("txns", null, cv)
         applyBalance(db, ts, p)
         return true
@@ -140,6 +179,29 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "money.db", n
     }
 
     @Synchronized
+    fun setNote(id: Long, note: String) {
+        val cv = ContentValues()
+        cv.put("note", note)
+        writableDatabase.update("txns", cv, "id=?", arrayOf(id.toString()))
+    }
+
+    @Synchronized
+    fun rename(id: Long, name: String) {
+        val cv = ContentValues()
+        cv.put("merchant", name)
+        writableDatabase.update("txns", cv, "id=?", arrayOf(id.toString()))
+    }
+
+    /** Names a UPI id (friend or shop) and updates every payment to it, past and future. */
+    @Synchronized
+    fun setPayee(upi: String, name: String, kind: String) {
+        val db = writableDatabase
+        db.execSQL("INSERT OR REPLACE INTO payees(upi, name, kind) VALUES(?, ?, ?)", arrayOf<Any>(upi, name, kind))
+        db.execSQL("UPDATE txns SET merchant=? WHERE upi=?", arrayOf<Any>(name, upi))
+        db.execSQL("UPDATE txns SET category=? WHERE upi=? AND debit=1", arrayOf<Any>(kindCategory(kind), upi))
+    }
+
+    @Synchronized
     fun delete(id: Long) {
         writableDatabase.delete("txns", "id=?", arrayOf(id.toString()))
     }
@@ -148,7 +210,7 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "money.db", n
     fun list(from: Long, to: Long): List<Txn> {
         val out = ArrayList<Txn>()
         readableDatabase.rawQuery(
-            "SELECT id, ts, amount, debit, merchant, category, source FROM txns " +
+            "SELECT id, ts, amount, debit, merchant, category, source, upi, ref, note FROM txns " +
                 "WHERE ts>=$from AND ts<$to ORDER BY ts DESC",
             null
         ).use { c ->
@@ -156,7 +218,8 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "money.db", n
                 out.add(
                     Txn(
                         c.getLong(0), c.getLong(1), c.getDouble(2), c.getInt(3) == 1,
-                        c.getString(4), c.getString(5), c.getString(6)
+                        c.getString(4), c.getString(5), c.getString(6),
+                        c.getString(7), c.getString(8), c.getString(9)
                     )
                 )
             }
