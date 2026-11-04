@@ -47,12 +47,21 @@ fun inr(v: Double): String {
     return (if (neg) "-" else "") + "₹" + grouped + "." + parts[1]
 }
 
+/** A day heading in the Daily tab. */
+class DayHdr(val label: String, val spent: Double, val income: Double)
+
+/** One person's total in the Friends tab. */
+class PersonRow(val name: String, val total: Double, val count: Int)
+
 class MainActivity : Activity() {
 
     private lateinit var db: Db
     private val month: Calendar = Calendar.getInstance()
     private val items = ArrayList<Txn>()
+    private val rows = ArrayList<Any>()
     private val adapter = TxnAdapter()
+    private var mode = 0 // 0 = Month, 1 = Daily, 2 = Friends
+    private val tabBtns = ArrayList<Button>()
 
     private lateinit var balanceText: TextView
     private lateinit var balanceSub: TextView
@@ -64,6 +73,7 @@ class MainActivity : Activity() {
     private val green = Color.parseColor("#2E7D32")
     private val red = Color.parseColor("#C62828")
     private val dateFmt = SimpleDateFormat("dd MMM, h:mm a", Locale.getDefault())
+    private val dayFmt = SimpleDateFormat("EEE, dd MMM yyyy", Locale.getDefault())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -75,7 +85,8 @@ class MainActivity : Activity() {
         list.adapter = adapter
         list.setOnItemClickListener { _, _, pos, _ ->
             val i = pos - list.headerViewsCount
-            if (i >= 0 && i < items.size) showTxnMenu(items[i])
+            val r = rows.getOrNull(i)
+            if (r is Txn) showTxnMenu(r)
         }
         setContentView(list)
 
@@ -144,6 +155,14 @@ class MainActivity : Activity() {
         return b
     }
 
+    private fun styleTabs() {
+        for (i in tabBtns.indices) {
+            val sel = i == mode
+            tabBtns[i].setBackgroundColor(if (sel) green else Color.parseColor("#DDDDDD"))
+            tabBtns[i].setTextColor(if (sel) Color.WHITE else Color.BLACK)
+        }
+    }
+
     private fun buildHeader(): View {
         val root = LinearLayout(this)
         root.orientation = LinearLayout.VERTICAL
@@ -163,6 +182,22 @@ class MainActivity : Activity() {
         card.addView(balanceSub)
         root.addView(card, lp(12))
 
+        // tabs
+        val tabs = LinearLayout(this)
+        tabs.orientation = LinearLayout.HORIZONTAL
+        val names = listOf("Month", "Daily", "Friends")
+        for (i in names.indices) {
+            val b = actionButton(names[i]) {
+                mode = i
+                styleTabs()
+                refresh()
+            }
+            tabBtns.add(b)
+            tabs.addView(b, lp(0, 1f))
+        }
+        styleTabs()
+        root.addView(tabs, lp(12))
+
         // month selector
         val nav = LinearLayout(this)
         nav.orientation = LinearLayout.HORIZONTAL
@@ -178,7 +213,7 @@ class MainActivity : Activity() {
         nav.addView(prev)
         nav.addView(monthText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         nav.addView(next)
-        root.addView(nav, lp(12))
+        root.addView(nav, lp(8))
 
         // income / spent
         val row = LinearLayout(this)
@@ -231,6 +266,7 @@ class MainActivity : Activity() {
         } else {
             cats.joinToString("\n") { it.first + ": " + inr(it.second) }
         }
+        catText.visibility = if (mode == 0) View.VISIBLE else View.GONE
 
         val b = db.balance()
         if (b == null) {
@@ -243,30 +279,99 @@ class MainActivity : Activity() {
 
         items.clear()
         items.addAll(db.list(from, to))
+
+        rows.clear()
+        when (mode) {
+            0 -> rows.addAll(items)
+            1 -> {
+                val byDay = LinkedHashMap<String, MutableList<Txn>>()
+                for (t in items) {
+                    val key = dayFmt.format(Date(t.ts))
+                    byDay.getOrPut(key) { ArrayList() }.add(t)
+                }
+                for ((label, list) in byDay) {
+                    var spent = 0.0
+                    var income = 0.0
+                    for (t in list) {
+                        if (t.isDebit) spent += t.amount else income += t.amount
+                    }
+                    rows.add(DayHdr(label, spent, income))
+                    rows.addAll(list)
+                }
+            }
+            else -> {
+                val totalsBy = LinkedHashMap<String, Double>()
+                val countBy = LinkedHashMap<String, Int>()
+                for (t in items) {
+                    if (t.isDebit && t.category == "Friends") {
+                        totalsBy[t.merchant] = (totalsBy[t.merchant] ?: 0.0) + t.amount
+                        countBy[t.merchant] = (countBy[t.merchant] ?: 0) + 1
+                    }
+                }
+                val sorted = totalsBy.entries.sortedByDescending { it.value }
+                for (e in sorted) {
+                    rows.add(PersonRow(e.key, e.value, countBy[e.key] ?: 0))
+                }
+                if (rows.isEmpty()) {
+                    rows.add("No friend payments this month.\nTap a transaction > Name this payee > Friend.")
+                }
+            }
+        }
         adapter.notifyDataSetChanged()
     }
 
     inner class TxnAdapter : BaseAdapter() {
-        override fun getCount(): Int = items.size
-        override fun getItem(position: Int): Any = items[position]
-        override fun getItemId(position: Int): Long = items[position].id
+        override fun getCount(): Int = rows.size
+        override fun getItem(position: Int): Any = rows[position]
+        override fun getItemId(position: Int): Long {
+            val r = rows[position]
+            return if (r is Txn) r.id else position.toLong()
+        }
 
         override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-            val t = items[position]
+            val r = rows[position]
             val row = LinearLayout(this@MainActivity)
             row.orientation = LinearLayout.HORIZONTAL
             row.gravity = Gravity.CENTER_VERTICAL
-            row.setPadding(dp(16), dp(10), dp(16), dp(10))
 
-            val left = LinearLayout(this@MainActivity)
-            left.orientation = LinearLayout.VERTICAL
-            left.addView(tv(t.merchant, 16f, true))
-            val extra = if (t.source == "MANUAL") " · manual" else ""
-            left.addView(tv(t.category + " · " + dateFmt.format(Date(t.ts)) + extra, 12f, false, Color.GRAY))
-            row.addView(left, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            if (r is DayHdr) {
+                row.setPadding(dp(16), dp(8), dp(16), dp(8))
+                row.setBackgroundColor(Color.parseColor("#EEEEEE"))
+                row.addView(tv(r.label, 14f, true), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                val right = LinearLayout(this@MainActivity)
+                right.orientation = LinearLayout.VERTICAL
+                right.gravity = Gravity.END
+                if (r.spent > 0) right.addView(tv("-" + inr(r.spent), 13f, true, red))
+                if (r.income > 0) right.addView(tv("+" + inr(r.income), 13f, true, green))
+                row.addView(right)
+            } else if (r is PersonRow) {
+                row.setPadding(dp(16), dp(10), dp(16), dp(10))
+                val left = LinearLayout(this@MainActivity)
+                left.orientation = LinearLayout.VERTICAL
+                left.addView(tv(r.name, 16f, true))
+                val times = if (r.count == 1) "1 payment" else "${r.count} payments"
+                left.addView(tv(times, 12f, false, Color.GRAY))
+                row.addView(left, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                row.addView(tv("-" + inr(r.total), 16f, true, red))
+            } else if (r is Txn) {
+                row.setPadding(dp(16), dp(10), dp(16), dp(10))
+                val left = LinearLayout(this@MainActivity)
+                left.orientation = LinearLayout.VERTICAL
+                left.addView(tv(r.merchant, 16f, true))
+                val extra = if (r.source == "MANUAL") " · manual" else ""
+                left.addView(tv(r.category + " · " + dateFmt.format(Date(r.ts)) + extra, 12f, false, Color.GRAY))
+                val n = r.note
+                if (n != null && n.isNotEmpty()) {
+                    left.addView(tv("📝 " + n, 12f, false, Color.DKGRAY))
+                }
+                row.addView(left, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
-            val sign = if (t.isDebit) "-" else "+"
-            row.addView(tv(sign + inr(t.amount), 16f, true, if (t.isDebit) red else green))
+                val sign = if (r.isDebit) "-" else "+"
+                row.addView(tv(sign + inr(r.amount), 16f, true, if (r.isDebit) red else green))
+            } else {
+                row.setPadding(dp(16), dp(16), dp(16), dp(16))
+                row.addView(tv(r.toString(), 13f, false, Color.GRAY))
+            }
             return row
         }
     }
@@ -349,9 +454,100 @@ class MainActivity : Activity() {
     private fun showTxnMenu(t: Txn) {
         AlertDialog.Builder(this)
             .setTitle(t.merchant + "  " + inr(t.amount))
-            .setItems(arrayOf("Change category", "Delete")) { _, which ->
-                if (which == 0) pickCategory(t) else confirmDelete(t)
+            .setItems(
+                arrayOf("Details (transaction ID)", "Name this payee (friend / shop)", "Add note", "Change category", "Delete")
+            ) { _, which ->
+                when (which) {
+                    0 -> showDetails(t)
+                    1 -> namePayee(t)
+                    2 -> editNote(t)
+                    3 -> pickCategory(t)
+                    else -> confirmDelete(t)
+                }
             }
+            .show()
+    }
+
+    private fun showDetails(t: Txn) {
+        val kind = if (t.isDebit) "Spent" else "Received"
+        val msg = "Name: " + t.merchant +
+            "\nType: " + kind +
+            "\nAmount: " + inr(t.amount) +
+            "\nDate: " + dateFmt.format(Date(t.ts)) +
+            "\nCategory: " + t.category +
+            "\nTransaction ID: " + (t.ref ?: "not available") +
+            "\nUPI ID: " + (t.upi ?: "not available") +
+            "\nNote: " + (t.note ?: "-")
+        AlertDialog.Builder(this).setTitle("Details").setMessage(msg).setPositiveButton("OK", null).show()
+    }
+
+    private fun namePayee(t: Txn) {
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.setPadding(dp(20), dp(8), dp(20), 0)
+
+        val name = EditText(this)
+        name.hint = "Name (e.g. Priyan or Murugan Stores)"
+        name.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS
+        if (!t.merchant.contains("@")) name.setText(t.merchant)
+
+        val kind = RadioGroup(this)
+        kind.orientation = LinearLayout.HORIZONTAL
+        val rbFriend = RadioButton(this)
+        rbFriend.text = "Friend / person"
+        rbFriend.id = View.generateViewId()
+        val rbShop = RadioButton(this)
+        rbShop.text = "Shop / business"
+        rbShop.id = View.generateViewId()
+        kind.addView(rbFriend)
+        kind.addView(rbShop)
+        if (t.category == "Shopping") rbShop.isChecked = true else rbFriend.isChecked = true
+
+        box.addView(name, lp())
+        box.addView(kind, lp(8))
+
+        val u = t.upi
+        val info = if (u != null) "All payments to $u will use this name." else "Only this entry will be renamed."
+
+        AlertDialog.Builder(this)
+            .setTitle("Who is this?")
+            .setMessage(info)
+            .setView(box)
+            .setPositiveButton("Save") { _, _ ->
+                val n = name.text.toString().trim()
+                if (n.isEmpty()) {
+                    Toast.makeText(this, "Enter a name", Toast.LENGTH_SHORT).show()
+                } else {
+                    val k = if (rbFriend.isChecked) "Friend" else "Shop"
+                    if (u != null) {
+                        db.setPayee(u, n, k)
+                    } else {
+                        db.rename(t.id, n)
+                        if (t.isDebit) db.setCategory(t.id, if (k == "Friend") "Friends" else "Shopping")
+                    }
+                    refresh()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun editNote(t: Txn) {
+        val et = EditText(this)
+        et.hint = "e.g. Dinner with Arun and Ravi"
+        et.inputType = InputType.TYPE_CLASS_TEXT
+        et.setText(t.note ?: "")
+        val wrap = LinearLayout(this)
+        wrap.setPadding(dp(20), dp(8), dp(20), 0)
+        wrap.addView(et, lp())
+        AlertDialog.Builder(this)
+            .setTitle("Note")
+            .setView(wrap)
+            .setPositiveButton("Save") { _, _ ->
+                db.setNote(t.id, et.text.toString().trim())
+                refresh()
+            }
+            .setNegativeButton("Cancel", null)
             .show()
     }
 
@@ -474,7 +670,8 @@ class MainActivity : Activity() {
                 } else {
                     val kind = if (p.isDebit) "Spent" else "Received"
                     val bal = if (p.balance != null) inr(p.balance) else "not in this SMS"
-                    "Type: $kind\nAmount: ${inr(p.amount)}\nMerchant: ${p.merchant}\nCategory: ${p.category}\nBalance: $bal"
+                    "Type: $kind\nAmount: ${inr(p.amount)}\nPayee: ${p.merchant}\nUPI ID: ${p.upi ?: "none"}\n" +
+                        "Transaction ID: ${p.ref ?: "none"}\nCategory: ${p.category}\nBalance: $bal"
                 }
                 AlertDialog.Builder(this).setMessage(msg).setPositiveButton("OK", null).show()
             }
