@@ -5,20 +5,20 @@ data class Parsed(
     val isDebit: Boolean,
     val merchant: String,
     val category: String,
-    val balance: Double?
+    val balance: Double?,
+    val upi: String? = null,
+    val ref: String? = null
 )
 
 /**
- * Reads a bank / UPI SMS and pulls out amount, debit-or-credit, merchant and balance.
- * It works from the wording of the message (not the sender name), so it handles most
- * Indian banks including TMB. If a message is not understood, use the "Test SMS" button
- * in the app and the patterns below can be adjusted.
+ * Reads a bank / UPI SMS and pulls out amount, debit-or-credit, merchant, UPI id,
+ * transaction reference and balance.
  */
 object SmsParser {
 
     val CATEGORIES = listOf(
         "Food", "Groceries", "Travel", "Bills", "Shopping", "Health",
-        "Entertainment", "Education", "Rent", "Transfer", "Other", "Income"
+        "Entertainment", "Education", "Rent", "Friends", "Transfer", "Other", "Income"
     )
 
     private val rules: List<Pair<String, List<String>>> = listOf(
@@ -32,7 +32,8 @@ object SmsParser {
         ),
         "Travel" to listOf(
             "uber", "olacabs", "ola cabs", "rapido", "irctc", "redbus", "petrol", "fuel", "bpcl",
-            "hpcl", "iocl", "indianoil", "fastag", "taxi", "railway", "tnstc", "abhibus", "makemytrip"
+            "hpcl", "iocl", "indianoil", "fastag", "taxi", "railway", "tnstc", "abhibus", "makemytrip",
+            "confirmtkt", "ixigo", "goibibo", "cleartrip", "yatra", "indigo", "ticket", "train"
         ),
         "Bills" to listOf(
             "jio", "airtel", "vodafone", "bsnl", "recharge", "electricity", "tneb", "tangedco",
@@ -54,9 +55,7 @@ object SmsParser {
         "Rent" to listOf("rent")
     )
 
-    // ---- patterns (kept as plain raw strings so they are easy to tweak) ----
-
-    private val balanceRe = Regex("""(?i)\b(?:avl\.?\s*bal(?:ance)?|available\s*bal(?:ance)?|clear\s*bal(?:ance)?|closing\s*bal(?:ance)?|bal(?:ance)?)\s*(?:is|:|-|=)?\s*(?:\b(?:rs|inr)\.?|₹)?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)""")
+    private val balanceRe = Regex("""(?i)\b(?:avl\.?\s*bal(?:ance)?|avbl\.?\s*bal(?:ance)?|available\s*bal(?:ance)?|clear\s*bal(?:ance)?|closing\s*bal(?:ance)?|bal(?:ance)?)\s*(?:is|:|-|=)?\s*(?:\b(?:rs|inr)\.?|₹)?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)""")
 
     private val amountAfterKeywordRe = Regex("""(?i)(?:debited|credited|debit|credit|spent|paid|received|withdrawn|sent|transferred)\D{0,25}?(?:\b(?:rs|inr)\.?|₹)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)""")
 
@@ -70,9 +69,16 @@ object SmsParser {
 
     private val skipRe = Regex("""(?i)\botp\b|one[- ]?time password|will be debited|to be debited|collect request|has requested|requested money|due on|due date|payment due|pre-?approved|failed|declined|unsuccessful|insufficient""")
 
-    private val bankishRe = Regex("""(?i)a/c|\bac\b|account|\bupi\b|bank|card|\bavl\b|\bbal\b|wallet|neft|imps|rtgs|atm""")
+    private val bankishRe = Regex("""(?i)a/c|\bac\b|account|\bupi\b|bank|card|\bavl\b|\bavbl\b|\bbal\b|wallet|neft|imps|rtgs|atm""")
 
     private val vpaRe = Regex("""(?i)\b([a-z0-9][a-z0-9._\-]+@[a-z][a-z0-9]+)\b""")
+
+    // UPI ids that are just a mobile number are almost always a person
+    private val phoneIdRe = Regex("""^[6-9][0-9]{9}@""")
+
+    // "UPI Ref No.630818475543" and similar
+    private val refRe = Regex("""(?i)ref(?:erence)?\.?\s*(?:no\.?|number)?\s*[:.\-]?\s*([0-9]{9,14})""")
+    private val refAltRe = Regex("""(?i)(?:rrn|utr|txn\s*id)\D{0,5}([0-9]{9,14})""")
 
     private val upiNarrationRe = Regex("""(?i)\bupi/(?:p2[ma]/)?\d{6,}/([A-Za-z0-9 &'_\-]{2,30})""")
 
@@ -81,8 +87,6 @@ object SmsParser {
     private val fromRe = Regex("""(?i)\bfrom\s+(?:vpa\s+)?([A-Za-z0-9][A-Za-z0-9 &'_\-]{1,34}?)(?=\s+(?:on|ref|refno|rrn|utr|upi|via|using|to|avl|bal|dated|txn|for|if|not|a/c|ac)\b|\s+-|[.,;()]|\s*\z)""")
 
     private val rejectNameRe = Regex("""(?i)^(?:rs|inr|ac|account|your|the|you|block|report|check|know|get|call|avoid|dispute|me|us)\b""")
-
-    // ---- main entry point ----
 
     /** Returns null when the text is not a money-movement bank message. */
     fun parse(raw: String): Parsed? {
@@ -117,25 +121,34 @@ object SmsParser {
             else -> d < c
         }
 
-        // 4. merchant / person
+        // 4. merchant / person, UPI id, reference number
         val hasUpi = Regex("(?i)\\bupi\\b").containsMatchIn(body)
+        val upi = vpaRe.find(body)?.groupValues?.get(1)
         val merchant = findMerchant(body, isDebit)
             ?: if (hasUpi) (if (isDebit) "UPI payment" else "UPI received")
             else (if (isDebit) "Bank debit" else "Bank credit")
 
-        return Parsed(amount, isDebit, merchant, categorize(merchant, body, isDebit), balance)
+        val ref = refRe.find(body)?.groupValues?.get(1)
+            ?: refAltRe.find(body)?.groupValues?.get(1)
+
+        val category = if (isDebit && upi != null && phoneIdRe.containsMatchIn(upi)) {
+            "Friends"
+        } else {
+            categorize(merchant, body, isDebit)
+        }
+
+        return Parsed(amount, isDebit, merchant, category, balance, upi, ref)
     }
 
+    /** Uses only the payee name (not the whole SMS), so words like "Current" do not confuse it. */
     fun categorize(merchant: String, body: String, isDebit: Boolean): String {
         if (!isDebit) return "Income"
-        val s = (merchant + " " + body).lowercase()
+        val s = merchant.lowercase()
         for ((cat, words) in rules) {
             if (words.any { s.contains(it) }) return cat
         }
         return "Other"
     }
-
-    // ---- helpers ----
 
     private fun toNum(s: String): Double? = s.replace(",", "").toDoubleOrNull()
 
